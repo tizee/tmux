@@ -25,8 +25,13 @@
  * crash_log_record() copies the most recent formatted log lines into a fixed
  * in-memory ring. On a fatal signal an async-signal-safe handler writes the
  * backtrace and the tail of that ring to <dir>/tmux-crash-<pid>.log, then
- * re-raises the signal so the OS crash reporter still runs. The point is that
+ * re-raises the signal so the OS crash reporter still runs. fatal()/fatalx()
+ * write the same file via crash_log_dump() before exiting. The point is that
  * even a release build in daily use leaves a locatable trail after a crash.
+ *
+ * Set TMUX_CRASH_LOG_NOISE=keep to retain the per-glyph render lines that are
+ * normally dropped from the ring (needed when the crash is in the render path
+ * itself).
  */
 
 /* Number of recent log lines retained, and the max bytes stored per line. */
@@ -35,6 +40,9 @@
 
 /* Install the fatal-signal handler; crash files are written under dir. */
 void	crash_log_init(const char *dir);
+
+/* Write the crash file from the fatal()/fatalx() path (no signal involved). */
+void	crash_log_dump(void);
 
 /* Record one already-formatted log line into the ring (cheap, no malloc). */
 void		crash_log_record(const char *line);

@@ -54,6 +54,10 @@ static volatile sig_atomic_t	crash_in_handler;
  * actually explain a crash. Drop them at the ring (they are victim residue,
  * not leads — see docs/DEBUGGING.md §1.1) and fold each run into a single
  * summary line so the timeline still shows a render burst happened.
+ *
+ * The exception is a crash *inside* the render path (the utf8.c/tty.c width
+ * and bounds assertions): there the dropped lines are the lead, not residue.
+ * Set TMUX_CRASH_LOG_NOISE=keep before starting the server to retain them.
  */
 static const char *crash_noise[] = {
 	"utf8_to_data:",
@@ -63,6 +67,26 @@ static const char *crash_noise[] = {
 	"input_top_bit_set",
 	"screen_write_combine:",
 };
+
+/* -1 until the first record resolves the environment; then 0 or 1. */
+static int			crash_noise_keep = -1;
+
+/*
+ * Resolved lazily rather than at init: lines are recorded from the moment the
+ * process starts, which is before crash_log_init() runs in server_start().
+ * getenv() does not allocate, so the record path stays malloc-free.
+ */
+static int
+crash_noise_dropped(void)
+{
+	const char	*e;
+
+	if (crash_noise_keep == -1) {
+		e = getenv("TMUX_CRASH_LOG_NOISE");
+		crash_noise_keep = (e != NULL && strcmp(e, "keep") == 0);
+	}
+	return (!crash_noise_keep);
+}
 
 static void
 crash_ring_put(const char *line)
@@ -79,11 +103,13 @@ crash_log_record(const char *line)
 	unsigned	i;
 	char		summary[64];
 
-	for (i = 0; i < nitems(crash_noise); i++) {
-		if (strncmp(line, crash_noise[i],
-		    strlen(crash_noise[i])) == 0) {
-			crash_ring_dropped++;
-			return;
+	if (crash_noise_dropped()) {
+		for (i = 0; i < nitems(crash_noise); i++) {
+			if (strncmp(line, crash_noise[i],
+			    strlen(crash_noise[i])) == 0) {
+				crash_ring_dropped++;
+				return;
+			}
 		}
 	}
 	if (crash_ring_dropped > 0) {
@@ -159,58 +185,105 @@ crash_signame(int sig)
 	}
 }
 
+/*
+ * Write the crash file. sig is the fatal signal, or 0 when called from
+ * fatal()/fatalx(), which die by exit(1) without ever raising a signal.
+ * Shared with the signal handler, so it uses only async-signal-safe calls.
+ */
 static void
-crash_handler(int sig)
+crash_dump(int sig)
 {
 	void		*bt[64];
 	int		 fd, n;
 	unsigned	 head, start, i;
 	char		 num[24];
 
+	if (crash_path[0] == '\0')
+		return;		/* not armed: client process, or pre-init */
+
+	fd = open(crash_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+	if (fd == -1)
+		return;
+
+	crash_puts(fd, "=== tmux crash ===\n");
+	if (sig != 0) {
+		crash_puts(fd, "signal: ");
+		crash_puts(fd, crash_signame(sig));
+		crash_puts(fd, " (");
+		crash_utoa((unsigned long)sig, num, sizeof num);
+		crash_puts(fd, num);
+		crash_puts(fd, ")\n");
+	} else {
+		/*
+		 * log_vwrite() recorded the fatal line into the ring just
+		 * before we were called, so the newest slot is the reason;
+		 * repeat it here instead of making the reader hunt for the
+		 * end of the trail.
+		 */
+		crash_puts(fd, "exit: fatal (no signal)\nreason: ");
+		if (crash_ring_head > 0) {
+			crash_puts(fd, crash_ring[(crash_ring_head - 1) %
+			    CRASH_RING_LINES]);
+		}
+		crash_puts(fd, "\n");
+	}
+	crash_puts(fd, "pid: ");
+	crash_utoa((unsigned long)getpid(), num, sizeof num);
+	crash_puts(fd, num);
+	if (!crash_noise_dropped())
+		crash_puts(fd, "\nring: render-noise filter off");
+
+	crash_puts(fd, "\n--- backtrace ---\n");
+	n = backtrace(bt, 64);
+	backtrace_symbols_fd(bt, n, fd);
+
+	crash_puts(fd, "--- recent log ring (oldest first) ---\n");
+	head = crash_ring_head;
+	start = (head > CRASH_RING_LINES) ? head - CRASH_RING_LINES : 0;
+	for (i = start; i < head; i++) {
+		const char	*l = crash_ring[i % CRASH_RING_LINES];
+
+		if (l[0] != '\0') {
+			crash_puts(fd, l);
+			(void)write(fd, "\n", 1);
+		}
+	}
+	if (crash_ring_dropped > 0) {
+		/* Noise dropped after the last kept line: flush the pending
+		 * count signal-safely so the trail's end is not silently
+		 * missing a render burst. */
+		crash_puts(fd, "(ring: dropped ");
+		crash_utoa((unsigned long)crash_ring_dropped, num, sizeof num);
+		crash_puts(fd, num);
+		crash_puts(fd, " render-noise lines)\n");
+	}
+	crash_puts(fd, "=== end ===\n");
+	(void)close(fd);
+}
+
+/*
+ * Dump from the fatal()/fatalx() path. Those die by exit(1), so without this
+ * neither the crash file nor the OS crash reporter records anything -- and the
+ * render-path assertions in utf8.c and tty.c all die that way.
+ */
+void
+crash_log_dump(void)
+{
+	if (crash_in_handler)
+		return;		/* a signal dump is already on file */
+	crash_in_handler = 1;
+	crash_dump(0);
+}
+
+static void
+crash_handler(int sig)
+{
 	/* If we fault again while handling, do not loop. */
 	if (crash_in_handler)
 		_exit(128 + sig);
 	crash_in_handler = 1;
 
-	fd = open(crash_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-	if (fd != -1) {
-		crash_puts(fd, "=== tmux crash ===\nsignal: ");
-		crash_puts(fd, crash_signame(sig));
-		crash_puts(fd, " (");
-		crash_utoa((unsigned long)sig, num, sizeof num);
-		crash_puts(fd, num);
-		crash_puts(fd, ")\npid: ");
-		crash_utoa((unsigned long)getpid(), num, sizeof num);
-		crash_puts(fd, num);
-
-		crash_puts(fd, "\n--- backtrace ---\n");
-		n = backtrace(bt, 64);
-		backtrace_symbols_fd(bt, n, fd);
-
-		crash_puts(fd, "--- recent log ring (oldest first) ---\n");
-		head = crash_ring_head;
-		start = (head > CRASH_RING_LINES) ? head - CRASH_RING_LINES : 0;
-		for (i = start; i < head; i++) {
-			const char	*l = crash_ring[i % CRASH_RING_LINES];
-
-			if (l[0] != '\0') {
-				crash_puts(fd, l);
-				(void)write(fd, "\n", 1);
-			}
-		}
-		if (crash_ring_dropped > 0) {
-			/* Noise dropped after the last kept line: flush the
-			 * pending count signal-safely so the trail's end is
-			 * not silently missing a render burst. */
-			crash_puts(fd, "(ring: dropped ");
-			crash_utoa((unsigned long)crash_ring_dropped, num,
-			    sizeof num);
-			crash_puts(fd, num);
-			crash_puts(fd, " render-noise lines)\n");
-		}
-		crash_puts(fd, "=== end ===\n");
-		(void)close(fd);
-	}
+	crash_dump(sig);
 
 	/* Restore the default and re-raise so the OS crash reporter runs too. */
 	signal(sig, SIG_DFL);

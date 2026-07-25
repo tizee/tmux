@@ -173,20 +173,44 @@ This fork ships a built-in ring-buffer crash logger. Because you are running a
 self-maintained build, it is on by default so that any unexpected server crash
 leaves a locatable trail without you having to reproduce it under a debugger.
 
-When the server dies from a fatal signal (SIGSEGV, SIGBUS, SIGABRT, SIGILL,
-SIGFPE) an async-signal-safe handler writes:
+When the server dies abnormally it writes:
 
 	<socket-dir>/tmux-crash-<pid>.log
 
-containing the signal, the pid, a symbolized backtrace, and the tail of the
-most recent internal log lines. The handler then re-raises the signal, so on
-macOS the usual system crash report (~/Library/Logs/DiagnosticReports) is still
-produced; the two are complementary. The newest crash files are kept and older
-ones pruned automatically.
+containing how it died, the pid, a symbolized backtrace, and the tail of the
+most recent internal log lines. The newest crash files are kept and older ones
+pruned automatically. Two ways of dying are covered:
+
+  fatal signal   SIGSEGV, SIGBUS, SIGABRT, SIGILL or SIGFPE. An async-signal-
+                 safe handler writes the file, then re-raises the signal, so on
+                 macOS the usual system crash report
+                 (~/Library/Logs/DiagnosticReports) is still produced; the two
+                 are complementary.
+
+  fatal exit     tmux's own assertions (for example "invalid UTF-8 width" or
+                 "x too big" from the render path) call fatal()/fatalx(), which
+                 exit(1) without raising a signal. The file is written before
+                 the exit and is headed "exit: fatal (no signal)" with the
+                 assertion message on the "reason:" line. There is no system
+                 crash report for these, so this file is the only artifact.
 
 Find the latest after a crash with:
 
 	$ ls -t "$(dirname "$(tmux display -p '#{socket_path}')")"/tmux-crash-*.log
+
+** Render-path crashes
+
+Per-glyph render log lines (utf8_*, screen_write_combine) are normally dropped
+from the in-memory ring and folded into a "(ring: dropped N render-noise
+lines)" summary: a busy TUI pane emits them several times per drawn character
+and would otherwise evict the command-level trail. When the crash is in the
+render path itself, those lines are the evidence -- restart the server with:
+
+	$ tmux kill-server
+	$ TMUX_CRASH_LOG_NOISE=keep tmux new-session
+
+Crash files written with the filter off say so in the header, so a file is
+never ambiguous about which policy produced it.
 
 ** Relationship to -v / -vv
 
@@ -201,9 +225,9 @@ tmux's -v flags and this crash log draw from the same internal log stream
 
   crash log   Always on, near-zero cost. It keeps only the last few thousand
               log lines (4096) in memory and writes them (with a backtrace)
-              only if the process crashes. Nothing is written during normal
-              operation. Use it to diagnose an unexpected crash after the
-              fact, with no prior setup.
+              only if the process dies abnormally. Nothing is written during
+              normal operation. Use it to diagnose an unexpected crash after
+              the fact, with no prior setup.
 
 In short: -vv is a firehose you turn on before reproducing; the crash log is a
 flight recorder that is always running and dumps only on a crash. They can be

@@ -176,6 +176,9 @@ fatal(const char *msg, ...)
 	log_vwrite(msg, ap, tmp);
 	va_end(ap);
 
+#ifdef ENABLE_CRASH_LOG
+	crash_log_dump();
+#endif
 	exit(1);
 }
 
@@ -189,5 +192,8 @@ fatalx(const char *msg, ...)
 	log_vwrite(msg, ap, "fatal: ");
 	va_end(ap);
 
+#ifdef ENABLE_CRASH_LOG
+	crash_log_dump();
+#endif
 	exit(1);
 }
