@@ -88,6 +88,39 @@ pub struct rust_grid {
     grid: *mut Grid,
 }
 
+/// Layout contract with the C side.
+///
+/// `rust_grid_cell` and `rust_grid` are hand-maintained mirrors of C
+/// `struct grid_cell` and `struct grid`. Neither compiler checks one against
+/// the other, so a field added on either side would silently misalign every
+/// cell that crosses the boundary. `grid-rust.c` carries the identical set of
+/// assertions against the same numbers; changing one requires changing both.
+const _: () = {
+    assert!(std::mem::size_of::<rust_grid_cell>() == 56);
+    assert!(std::mem::offset_of!(rust_grid_cell, data) == 0);
+    assert!(std::mem::offset_of!(rust_grid_cell, have) == 32);
+    assert!(std::mem::offset_of!(rust_grid_cell, size) == 33);
+    assert!(std::mem::offset_of!(rust_grid_cell, width) == 34);
+    assert!(std::mem::offset_of!(rust_grid_cell, attr) == 36);
+    assert!(std::mem::offset_of!(rust_grid_cell, flags) == 38);
+    assert!(std::mem::offset_of!(rust_grid_cell, fg) == 40);
+    assert!(std::mem::offset_of!(rust_grid_cell, bg) == 44);
+    assert!(std::mem::offset_of!(rust_grid_cell, us) == 48);
+    assert!(std::mem::offset_of!(rust_grid_cell, link) == 52);
+
+    assert!(std::mem::size_of::<rust_grid>() == 48);
+    assert!(std::mem::offset_of!(rust_grid, flags) == 0);
+    assert!(std::mem::offset_of!(rust_grid, sx) == 4);
+    assert!(std::mem::offset_of!(rust_grid, sy) == 8);
+    assert!(std::mem::offset_of!(rust_grid, hscrolled) == 12);
+    assert!(std::mem::offset_of!(rust_grid, hsize) == 16);
+    assert!(std::mem::offset_of!(rust_grid, hlimit) == 20);
+    assert!(std::mem::offset_of!(rust_grid, scroll_added) == 24);
+    assert!(std::mem::offset_of!(rust_grid, scroll_collected) == 28);
+    assert!(std::mem::offset_of!(rust_grid, scroll_generation) == 32);
+    assert!(std::mem::offset_of!(rust_grid, grid) == 40);
+};
+
 impl rust_grid {
     fn inner(&self) -> &Grid {
         // SAFETY: `grid` is set once at create and freed only at destroy.

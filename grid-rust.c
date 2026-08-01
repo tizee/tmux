@@ -58,6 +58,86 @@ void	 rust_grid_duplicate_lines(struct grid *, u_int,
 	    const struct grid *, u_int, u_int);
 void	 rust_grid_reflow(struct grid *, u_int);
 int	 rust_grid_compare(const struct grid *, const struct grid *);
+
+/*
+ * The Rust side mirrors these two structs with #[repr(C)] declarations it
+ * maintains by hand (tmux-rs/grid-core-ffi/src/lib.rs). Nothing in either
+ * compiler checks one against the other, so a field added to struct grid_cell
+ * during an upstream rebase would silently misalign every cell that crosses
+ * the boundary -- corruption, not a build failure.
+ *
+ * Pin the layout on both sides against the same numbers. The Rust file
+ * carries the identical set of assertions; change one and both must be
+ * updated deliberately.
+ */
+#define RUST_GRID_CELL_BYTES		56
+#define RUST_GRID_CELL_HAVE_OFF		32
+#define RUST_GRID_CELL_SIZE_OFF		33
+#define RUST_GRID_CELL_WIDTH_OFF	34
+#define RUST_GRID_CELL_ATTR_OFF		36
+#define RUST_GRID_CELL_FLAGS_OFF	38
+#define RUST_GRID_CELL_FG_OFF		40
+#define RUST_GRID_CELL_BG_OFF		44
+#define RUST_GRID_CELL_US_OFF		48
+#define RUST_GRID_CELL_LINK_OFF		52
+
+#define RUST_GRID_BYTES			48
+#define RUST_GRID_SX_OFF		4
+#define RUST_GRID_SY_OFF		8
+#define RUST_GRID_HSCROLLED_OFF		12
+#define RUST_GRID_HSIZE_OFF		16
+#define RUST_GRID_HLIMIT_OFF		20
+#define RUST_GRID_SCROLL_ADDED_OFF	24
+#define RUST_GRID_SCROLL_COLLECTED_OFF	28
+#define RUST_GRID_SCROLL_GENERATION_OFF	32
+#define RUST_GRID_LINEDATA_OFF		40
+
+#define RUST_LAYOUT_ASSERT(expr, what)					\
+	_Static_assert(expr, "grid-core-ffi layout mismatch: " what)
+
+RUST_LAYOUT_ASSERT(sizeof(struct grid_cell) == RUST_GRID_CELL_BYTES,
+    "sizeof(struct grid_cell)");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, data) == 0, "grid_cell.data");
+RUST_LAYOUT_ASSERT(sizeof(((struct grid_cell *)0)->data.data) == UTF8_SIZE,
+    "grid_cell.data.data");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, data.have) ==
+    RUST_GRID_CELL_HAVE_OFF, "grid_cell.data.have");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, data.size) ==
+    RUST_GRID_CELL_SIZE_OFF, "grid_cell.data.size");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, data.width) ==
+    RUST_GRID_CELL_WIDTH_OFF, "grid_cell.data.width");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, attr) ==
+    RUST_GRID_CELL_ATTR_OFF, "grid_cell.attr");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, flags) ==
+    RUST_GRID_CELL_FLAGS_OFF, "grid_cell.flags");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, fg) == RUST_GRID_CELL_FG_OFF,
+    "grid_cell.fg");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, bg) == RUST_GRID_CELL_BG_OFF,
+    "grid_cell.bg");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, us) == RUST_GRID_CELL_US_OFF,
+    "grid_cell.us");
+RUST_LAYOUT_ASSERT(offsetof(struct grid_cell, link) ==
+    RUST_GRID_CELL_LINK_OFF, "grid_cell.link");
+
+RUST_LAYOUT_ASSERT(sizeof(struct grid) == RUST_GRID_BYTES,
+    "sizeof(struct grid)");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, flags) == 0, "grid.flags");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, sx) == RUST_GRID_SX_OFF, "grid.sx");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, sy) == RUST_GRID_SY_OFF, "grid.sy");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, hscrolled) ==
+    RUST_GRID_HSCROLLED_OFF, "grid.hscrolled");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, hsize) == RUST_GRID_HSIZE_OFF,
+    "grid.hsize");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, hlimit) == RUST_GRID_HLIMIT_OFF,
+    "grid.hlimit");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, scroll_added) ==
+    RUST_GRID_SCROLL_ADDED_OFF, "grid.scroll_added");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, scroll_collected) ==
+    RUST_GRID_SCROLL_COLLECTED_OFF, "grid.scroll_collected");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, scroll_generation) ==
+    RUST_GRID_SCROLL_GENERATION_OFF, "grid.scroll_generation");
+RUST_LAYOUT_ASSERT(offsetof(struct grid, linedata) ==
+    RUST_GRID_LINEDATA_OFF, "grid.linedata");
 void	 rust_grid_wrap_position(const struct grid *, u_int, u_int, u_int *,
 	    u_int *);
 void	 rust_grid_unwrap_position(const struct grid *, u_int *, u_int *,
