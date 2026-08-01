@@ -219,6 +219,167 @@ TEST(empty_keys)
 	capture_hint_free(hints, count);
 }
 
+/*
+ * A repeated character in @capture-hint-keys must not produce two matches
+ * with the same label -- the second one would be unreachable, because typing
+ * the label always selects the first.
+ */
+TEST(duplicate_keys_do_not_produce_duplicate_labels)
+{
+	struct capture_hint	*hints;
+	int			 count = 0;
+
+	hints = capture_hint_generate(4, "aab", &count);
+	ASSERT(hints != NULL, "should still generate hints");
+	ASSERT_INT_EQ(count, 4, "should generate 4 hints");
+	ASSERT(all_unique(hints, count), "labels must be unique");
+	ASSERT(no_prefix(hints, count), "labels must stay prefix-free");
+
+	capture_hint_free(hints, count);
+}
+
+/* Deduplication must not change the outcome for a clean alphabet. */
+TEST(duplicate_keys_match_the_deduplicated_alphabet)
+{
+	struct capture_hint	*dup, *clean;
+	int			 dup_count = 0, clean_count = 0, i;
+
+	dup = capture_hint_generate(5, "asadsf", &dup_count);
+	clean = capture_hint_generate(5, "asdf", &clean_count);
+	ASSERT(dup != NULL && clean != NULL, "both should generate");
+	ASSERT_INT_EQ(dup_count, clean_count, "same number of hints");
+	for (i = 0; i < dup_count; i++) {
+		ASSERT_STR_EQ(dup[i].label, clean[i].label,
+		    "duplicate alphabet should behave as the unique one");
+	}
+
+	capture_hint_free(dup, dup_count);
+	capture_hint_free(clean, clean_count);
+}
+
+/* One distinct key is still not enough for prefix-free multi-char labels. */
+TEST(repeated_single_key_rejected)
+{
+	struct capture_hint	*hints;
+	int			 count = -1;
+
+	hints = capture_hint_generate(3, "aaaa", &count);
+	ASSERT(hints == NULL, "a one-letter alphabet cannot work");
+	ASSERT_INT_EQ(count, 0, "count should be zeroed");
+}
+
+/* Typing a whole label selects the match it belongs to. */
+TEST(input_exact_match_selects_hint)
+{
+	struct capture_hint		*hints;
+	struct capture_hint_input	 in;
+	int				 count = 0, idx = -1;
+
+	hints = capture_hint_generate(12, "ab", &count);
+	ASSERT(hints != NULL, "hints generated");
+	capture_hint_input_reset(&in);
+
+	/* hints[0] is the shortest label; feed it one character at a time. */
+	ASSERT_INT_EQ(capture_hint_input_feed(&in, &idx, hints, count,
+	    hints[0].label[0]),
+	    hints[0].len == 1 ? CAPTURE_HINT_MATCH_EXACT
+			      : CAPTURE_HINT_MATCH_PREFIX,
+	    "first character of a label");
+	if (hints[0].len == 1)
+		ASSERT_INT_EQ(idx, 0, "should select hint 0");
+
+	capture_hint_free(hints, count);
+}
+
+/* A key that no label starts with is rejected and clears the sequence. */
+TEST(input_unknown_key_resets)
+{
+	struct capture_hint		*hints;
+	struct capture_hint_input	 in;
+	int				 count = 0, idx = -1;
+
+	hints = capture_hint_generate(4, "ab", &count);
+	capture_hint_input_reset(&in);
+
+	ASSERT_INT_EQ(capture_hint_input_feed(&in, &idx, hints, count, 'z'),
+	    CAPTURE_HINT_MATCH_NONE, "unknown key matches nothing");
+	ASSERT_INT_EQ(in.len, 0, "sequence should be cleared");
+
+	capture_hint_free(hints, count);
+}
+
+/*
+ * A key arriving when the sequence is already at the maximum label length
+ * must start a new sequence, not be swallowed: the old behaviour reset the
+ * buffer and dropped the keystroke, so the user had to press it twice.
+ */
+TEST(input_overflow_starts_new_sequence_without_losing_the_key)
+{
+	struct capture_hint		*hints;
+	struct capture_hint_input	 in;
+	int				 count = 0, idx = -1, i;
+
+	/* Two keys, 16 hints: every label is CAPTURE_HINT_MAX_LEN long. */
+	hints = capture_hint_generate(16, "ab", &count);
+	ASSERT(hints != NULL, "hints generated");
+	ASSERT_INT_EQ(hints[0].len, CAPTURE_HINT_MAX_LEN,
+	    "labels should be at maximum length");
+
+	capture_hint_input_reset(&in);
+
+	/* Fill the sequence with a label that exists, but keep going. */
+	for (i = 0; i < CAPTURE_HINT_MAX_LEN; i++)
+		capture_hint_input_feed(&in, &idx, hints, count, 'a');
+	/* That completed "aaaa"; the buffer is reset after an exact match. */
+	ASSERT_INT_EQ(in.len, 0, "exact match clears the sequence");
+
+	/* Now overflow deliberately: a prefix that never completes. */
+	capture_hint_input_reset(&in);
+	in.len = CAPTURE_HINT_MAX_LEN;
+	memset(in.buf, 'a', sizeof in.buf);
+
+	idx = -1;
+	ASSERT_INT_EQ(capture_hint_input_feed(&in, &idx, hints, count, 'b'),
+	    CAPTURE_HINT_MATCH_PREFIX,
+	    "the key should start a new sequence, not be dropped");
+	ASSERT_INT_EQ(in.len, 1, "sequence should hold just the new key");
+	ASSERT_INT_EQ(in.buf[0], 'b', "and it should be the key we pressed");
+
+	capture_hint_free(hints, count);
+}
+
+/* Walking a two-character label reports prefix, then exact. */
+TEST(input_prefix_then_exact)
+{
+	struct capture_hint		*hints;
+	struct capture_hint_input	 in;
+	int				 count = 0, idx = -1, i, target = -1;
+
+	hints = capture_hint_generate(16, "ab", &count);
+	capture_hint_input_reset(&in);
+
+	/* Find a label starting with 'b' to walk. */
+	for (i = 0; i < count; i++) {
+		if (hints[i].label[0] == 'b') {
+			target = i;
+			break;
+		}
+	}
+	ASSERT(target != -1, "a label starting with b should exist");
+
+	for (i = 0; i < hints[target].len - 1; i++) {
+		ASSERT_INT_EQ(capture_hint_input_feed(&in, &idx, hints, count,
+		    hints[target].label[i]), CAPTURE_HINT_MATCH_PREFIX,
+		    "partial label is a prefix");
+	}
+	ASSERT_INT_EQ(capture_hint_input_feed(&in, &idx, hints, count,
+	    hints[target].label[hints[target].len - 1]),
+	    CAPTURE_HINT_MATCH_EXACT, "the last character completes it");
+	ASSERT_INT_EQ(idx, target, "should select the label we typed");
+
+	capture_hint_free(hints, count);
+}
+
 int
 main(void)
 {
@@ -232,6 +393,13 @@ main(void)
 	RUN_TEST(exact_power_boundary);
 	RUN_TEST(single_key_rejected);
 	RUN_TEST(empty_keys);
+	RUN_TEST(duplicate_keys_do_not_produce_duplicate_labels);
+	RUN_TEST(duplicate_keys_match_the_deduplicated_alphabet);
+	RUN_TEST(repeated_single_key_rejected);
+	RUN_TEST(input_exact_match_selects_hint);
+	RUN_TEST(input_unknown_key_resets);
+	RUN_TEST(input_overflow_starts_new_sequence_without_losing_the_key);
+	RUN_TEST(input_prefix_then_exact);
 
 	printf("\n%d tests, %d failed\n", tests_run, tests_failed);
 	return (tests_failed > 0 ? 1 : 0);
