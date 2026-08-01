@@ -21,7 +21,7 @@ dependency-free implementation, and is compiled in only when configured with
 | `capture-pattern.c` / `.h` | Regex match over one line, trailing-punctuation trimming, overlap resolution |
 | `capture-hint.c` / `.h` | Prefix-free, minimum-length hint-label generation over a key alphabet |
 | `window-copy.c` | Overlay lifecycle: scan, hint assignment, per-pane key table, draw, key handling, copy, teardown (all `window_copy_capture_*`) |
-| `key-bindings.c` | Default root binding `Y` → `capture-mode` |
+| `key-bindings.c` | Default bindings: `Y` in `copy-mode`/`copy-mode-vi` → `send-keys -X capture`; `Y` in `prefix` → `capture-mode` |
 | `options-table.c` | `@capture-*` user options |
 
 ## Design Rationale
@@ -50,7 +50,7 @@ Three pure modules (pattern matching, hint generation) sit under one stateful
 integration layer in `window-copy.c`. The command layer is a thin guard.
 
 ```
-        Y  (root key)                capture-mode (command)
+     prefix Y  (key)                capture-mode (command)
              \                          /
               v                        v
         cmd_capture_mode_exec  (client + session guard)
