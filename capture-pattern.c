@@ -24,13 +24,14 @@
 
 /*
  * Compile a regex pattern string (with | alternations).
- * Returns 0 on success, -1 on error.
+ * Returns 0 on success, -1 on error; capture_pattern_error() then says why.
  */
 int
 capture_pattern_compile(struct capture_pattern *cp, const char *pattern)
 {
 	int	 rc;
-	char	 errbuf[256];
+
+	cp->error[0] = '\0';
 
 	if (pattern == NULL || *pattern == '\0') {
 		cp->valid = 0;
@@ -39,13 +40,19 @@ capture_pattern_compile(struct capture_pattern *cp, const char *pattern)
 
 	rc = regcomp(&cp->re, pattern, REG_EXTENDED);
 	if (rc != 0) {
-		regerror(rc, &cp->re, errbuf, sizeof errbuf);
+		regerror(rc, &cp->re, cp->error, sizeof cp->error);
 		cp->valid = 0;
 		return (-1);
 	}
 
 	cp->valid = 1;
 	return (0);
+}
+
+const char *
+capture_pattern_error(const struct capture_pattern *cp)
+{
+	return (cp->error);
 }
 
 void
@@ -292,51 +299,159 @@ capture_match_length(const struct capture_match *m)
 }
 
 /*
+ * True when a is earlier on screen than b. Matches are produced row by row,
+ * left to right, so this is also their original array order -- which the
+ * selection below permutes and then has to restore.
+ */
+static int
+capture_match_before(const struct capture_match *a,
+    const struct capture_match *b)
+{
+	if (a->sy != b->sy)
+		return (a->sy < b->sy);
+	return (a->sx < b->sx);
+}
+
+/*
+ * True when a wins against b: the longer match wins, and on equal length the
+ * match earlier on screen wins.
+ */
+static int
+capture_match_beats(const struct capture_match *a,
+    const struct capture_match *b)
+{
+	u_int	alen = capture_match_length(a);
+	u_int	blen = capture_match_length(b);
+
+	if (alen != blen)
+		return (alen > blen);
+	return (capture_match_before(a, b));
+}
+
+/*
+ * Order for qsort: screen order, which is also the order matches are
+ * produced in and the order hint labels are assigned in.
+ */
+static int
+capture_match_cmp(const void *av, const void *bv)
+{
+	const struct capture_match	*a = av, *b = bv;
+
+	if (a->sy != b->sy)
+		return (a->sy < b->sy ? -1 : 1);
+	if (a->sx != b->sx)
+		return (a->sx < b->sx ? -1 : 1);
+	return (0);
+}
+
+/*
+ * Resolve one cluster of mutually reachable overlaps, in place over
+ * [from, to). Selection runs strongest-first: take the strongest undecided
+ * match, drop everything it overlaps, repeat. A match may only be removed by
+ * a rival that itself survives -- resolving pairwise in array order instead
+ * would let a match be removed by a rival that is dropped later, silently
+ * losing a selectable target that overlapped nothing else. Returns the number
+ * of survivors, left at the front of the range in screen order.
+ */
+static int
+capture_pattern_resolve_cluster(struct capture_match *matches, int from, int to)
+{
+	struct capture_match	 tmp;
+	int			 kept = from, best, i, j;
+
+	while (kept < to) {
+		/* Strongest of the still-undecided matches. */
+		best = -1;
+		for (i = kept; i < to; i++) {
+			if (matches[i].text == NULL)
+				continue;
+			if (best == -1 ||
+			    capture_match_beats(&matches[i], &matches[best]))
+				best = i;
+		}
+		if (best == -1)
+			break;
+
+		tmp = matches[kept];
+		matches[kept] = matches[best];
+		matches[best] = tmp;
+
+		/* It survives, so everything it overlaps now loses. */
+		for (i = kept + 1; i < to; i++) {
+			if (matches[i].text == NULL)
+				continue;
+			if (capture_match_overlaps(&matches[kept],
+			    &matches[i])) {
+				free(matches[i].text);
+				matches[i].text = NULL;
+			}
+		}
+		kept++;
+	}
+
+	/* Selection ran by strength; hints are assigned in screen order. */
+	for (i = from + 1; i < kept; i++) {
+		tmp = matches[i];
+		for (j = i; j > from &&
+		    capture_match_before(&tmp, &matches[j - 1]); j--)
+			matches[j] = matches[j - 1];
+		matches[j] = tmp;
+	}
+
+	return (kept - from);
+}
+
+/*
  * Resolve overlapping matches.
  * Rule: longer match wins. If same length, earlier match wins.
- * Overlapping losers have their text set to NULL, then the array is compacted.
+ *
+ * Sorting by screen order first makes every set of mutually overlapping
+ * matches a contiguous run: if a and c overlap and b starts between them then
+ * b starts before a ends, so b overlaps a too. Each such cluster is therefore
+ * resolved independently, and the quadratic selection only ever runs over one
+ * cluster. Disjoint input -- which is what one left-to-right scan per row
+ * produces, and so what capture mode feeds this today -- costs a sort and a
+ * single linear pass.
  */
 void
 capture_pattern_resolve_overlaps(struct capture_match *matches, int *count)
 {
-	int i, j, n;
+	int	n, i, from, kept, total;
+	u_int	reach;
 
 	n = *count;
-	for (i = 0; i < n; i++) {
-		if (matches[i].text == NULL)
+	if (n < 2)
+		return;
+
+	qsort(matches, (size_t)n, sizeof *matches, capture_match_cmp);
+
+	total = 0;
+	from = 0;
+	reach = matches[0].ex;
+	for (i = 1; i <= n; i++) {
+		/*
+		 * The cluster ends at the first match that starts on a new row
+		 * or at or after every end seen so far.
+		 */
+		if (i < n && matches[i].sy == matches[from].sy &&
+		    matches[i].sx < reach) {
+			if (matches[i].ex > reach)
+				reach = matches[i].ex;
 			continue;
-		for (j = i + 1; j < n; j++) {
-			if (matches[j].text == NULL)
-				continue;
-			if (!capture_match_overlaps(&matches[i], &matches[j]))
-				continue;
-
-			if (capture_match_length(&matches[i]) <
-			    capture_match_length(&matches[j])) {
-				free(matches[i].text);
-				matches[i].text = NULL;
-				break; /* i lost, move to next i */
-			} else {
-				/*
-				 * Same length or longer: earlier match
-				 * (lower index) wins.
-				 */
-				free(matches[j].text);
-				matches[j].text = NULL;
-			}
 		}
+
+		kept = capture_pattern_resolve_cluster(matches, from, i);
+		if (total != from)
+			memmove(&matches[total], &matches[from],
+			    (size_t)kept * sizeof *matches);
+		total += kept;
+
+		from = i;
+		if (i < n)
+			reach = matches[i].ex;
 	}
 
-	/* Compact array, removing NULL entries. */
-	j = 0;
-	for (i = 0; i < n; i++) {
-		if (matches[i].text != NULL) {
-			if (i != j)
-				matches[j] = matches[i];
-			j++;
-		}
-	}
-	*count = j;
+	*count = total;
 }
 
 void

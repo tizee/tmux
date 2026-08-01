@@ -598,6 +598,130 @@ TEST(overlap_same_length_earlier_wins)
 	capture_match_free(matches, count);
 }
 
+/*
+ * A match must only be removed by a rival that itself survives. Here B is
+ * covered by A, but A then loses to C -- and B never overlapped C, so B is
+ * still a legitimate selection target and must be kept.
+ */
+TEST(overlap_keeps_match_whose_only_rival_was_itself_removed)
+{
+	struct capture_match *matches;
+	int		      count = 3;
+
+	matches = calloc(3, sizeof *matches);
+
+	/* A: [0,10), loses to C. */
+	matches[0].sx = 0;
+	matches[0].ex = 10;
+	matches[0].text = strdup("A");
+
+	/* B: [0,5), overlaps A only. */
+	matches[1].sx = 0;
+	matches[1].ex = 5;
+	matches[1].text = strdup("B");
+
+	/* C: [9,20), overlaps A only, longest of the three. */
+	matches[2].sx = 9;
+	matches[2].ex = 20;
+	matches[2].text = strdup("C");
+
+	capture_pattern_resolve_overlaps(matches, &count);
+	ASSERT_INT_EQ(count, 2, "B and C should both survive");
+	ASSERT_STR_EQ(matches[0].text, "B", "B kept, in screen order");
+	ASSERT_STR_EQ(matches[1].text, "C", "C kept, in screen order");
+
+	capture_match_free(matches, count);
+}
+
+/*
+ * The same rule down a chain, with the array in screen order and the
+ * strongest match last: C loses to B, B loses to A, and C does not overlap
+ * A -- so once B is gone nothing beats C and it must be kept.
+ */
+TEST(overlap_chain_resolves_by_strength_not_array_order)
+{
+	struct capture_match *matches;
+	int		      count = 3;
+
+	matches = calloc(3, sizeof *matches);
+
+	/* C: [0,5), weakest, overlaps B only. */
+	matches[0].sx = 0;
+	matches[0].ex = 5;
+	matches[0].text = strdup("C");
+
+	/* B: [4,14), overlaps both C and A. */
+	matches[1].sx = 4;
+	matches[1].ex = 14;
+	matches[1].text = strdup("B");
+
+	/* A: [13,33), strongest, overlaps B only. */
+	matches[2].sx = 13;
+	matches[2].ex = 33;
+	matches[2].text = strdup("A");
+
+	capture_pattern_resolve_overlaps(matches, &count);
+	ASSERT_INT_EQ(count, 2, "C and A should both survive");
+	ASSERT_STR_EQ(matches[0].text, "C", "C kept, in screen order");
+	ASSERT_STR_EQ(matches[1].text, "A", "A kept, in screen order");
+
+	capture_match_free(matches, count);
+}
+
+/* Matches on different rows never compete, whatever their columns. */
+TEST(overlap_ignores_matches_on_other_rows)
+{
+	struct capture_match *matches;
+	int		      count = 2;
+
+	matches = calloc(2, sizeof *matches);
+
+	matches[0].sy = matches[0].ey = 0;
+	matches[0].sx = 0;
+	matches[0].ex = 20;
+	matches[0].text = strdup("row0");
+
+	matches[1].sy = matches[1].ey = 1;
+	matches[1].sx = 0;
+	matches[1].ex = 4;
+	matches[1].text = strdup("row1");
+
+	capture_pattern_resolve_overlaps(matches, &count);
+	ASSERT_INT_EQ(count, 2, "matches on different rows both kept");
+
+	capture_match_free(matches, count);
+}
+
+/*
+ * A rejected pattern must say why: the user typed @capture-patterns and
+ * needs the regex error, not a silent disarmed overlay.
+ */
+TEST(compile_invalid_regex_reports_reason)
+{
+	struct capture_pattern	 cp;
+	const char		*err;
+
+	ASSERT_INT_EQ(capture_pattern_compile(&cp, "[unclosed"), -1,
+	    "invalid regex should fail");
+
+	err = capture_pattern_error(&cp);
+	ASSERT(err != NULL, "error text should be available");
+	ASSERT(*err != '\0', "error text should not be empty");
+	capture_pattern_free(&cp);
+}
+
+/* A pattern that compiles reports no error. */
+TEST(compile_valid_regex_reports_no_reason)
+{
+	struct capture_pattern	 cp;
+
+	ASSERT_INT_EQ(capture_pattern_compile(&cp, "[0-9]+"), 0,
+	    "valid regex should compile");
+	ASSERT_STR_EQ(capture_pattern_error(&cp), "",
+	    "no error text after a successful compile");
+	capture_pattern_free(&cp);
+}
+
 int
 main(void)
 {
@@ -607,6 +731,8 @@ main(void)
 	RUN_TEST(compile_empty_string);
 	RUN_TEST(compile_simple_pattern);
 	RUN_TEST(compile_invalid_regex);
+	RUN_TEST(compile_invalid_regex_reports_reason);
+	RUN_TEST(compile_valid_regex_reports_no_reason);
 	RUN_TEST(match_url);
 	RUN_TEST(match_email);
 	RUN_TEST(match_home_path);
@@ -629,6 +755,9 @@ main(void)
 	RUN_TEST(overlap_longer_wins);
 	RUN_TEST(overlap_non_overlapping);
 	RUN_TEST(overlap_same_length_earlier_wins);
+	RUN_TEST(overlap_keeps_match_whose_only_rival_was_itself_removed);
+	RUN_TEST(overlap_chain_resolves_by_strength_not_array_order);
+	RUN_TEST(overlap_ignores_matches_on_other_rows);
 
 	printf("\n%d tests, %d failed\n", tests_run, tests_failed);
 	return (tests_failed > 0 ? 1 : 0);

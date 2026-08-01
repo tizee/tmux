@@ -55,10 +55,14 @@
 	CAPTURE_PAT_HEX_COLOR "|" CAPTURE_PAT_MAC "|" CAPTURE_PAT_SHA256 "|" \
 	CAPTURE_PAT_HEX_ADDRESS
 
+/* Longest regex compile error kept for the user, including the NUL. */
+#define CAPTURE_PATTERN_ERRLEN 256
+
 /* A compiled pattern (single regex with alternations). */
 struct capture_pattern {
 	regex_t	 re;
 	int	 valid;		/* 1 if compiled successfully */
+	char	 error[CAPTURE_PATTERN_ERRLEN];	/* why the compile failed */
 };
 
 /* A single match result from pattern scanning. */
@@ -71,6 +75,13 @@ struct capture_match {
 /* Compile a regex pattern string. Returns 0 on success, -1 on error. */
 int			 capture_pattern_compile(struct capture_pattern *,
 			     const char *);
+
+/*
+ * Why the last compile failed, as a regerror() string. Empty when the pattern
+ * compiled. Valid until the next compile; never NULL.
+ */
+const char		*capture_pattern_error(const struct capture_pattern *);
+
 void			 capture_pattern_free(struct capture_pattern *);
 
 /*
