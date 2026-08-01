@@ -35,6 +35,10 @@
 #define CRASH_KEEP_FILES 20
 #define CRASH_PATH_MAX	 4096
 
+/* Prefix of every crash file name, and how many one prune pass can consider. */
+#define CRASH_FILE_PREFIX	"tmux-crash-"
+#define CRASH_PRUNE_WINDOW	256
+
 /*
  * The ring is written by the (single-threaded) server whenever it logs, and
  * read from the signal handler. A signal can interrupt a half-written slot;
@@ -67,24 +71,51 @@ static const char *crash_noise[] = {
 	"input_top_bit_set",
 	"screen_write_combine:",
 };
-
-/* -1 until the first record resolves the environment; then 0 or 1. */
-static int			crash_noise_keep = -1;
+static size_t	crash_noise_len[nitems(crash_noise)];
 
 /*
- * Resolved lazily rather than at init: lines are recorded from the moment the
- * process starts, which is before crash_log_init() runs in server_start().
- * getenv() does not allocate, so the record path stays malloc-free.
+ * Both -1 until the first record or crash_log_init() resolves them; then 0
+ * or 1. Resolution reads the environment, which is not async-signal-safe, so
+ * it happens only on the record path and at init -- never in the handler,
+ * which reads the already-resolved values.
  */
+static int			crash_log_enabled = -1;
+static int			crash_noise_keep = -1;
+
+static void
+crash_log_resolve(void)
+{
+	const char	*e;
+	unsigned	 i;
+
+	if (crash_log_enabled != -1)
+		return;
+
+	e = getenv("TMUX_CRASH_LOG");
+	crash_log_enabled = (e == NULL || strcmp(e, "off") != 0);
+
+	e = getenv("TMUX_CRASH_LOG_NOISE");
+	crash_noise_keep = (e != NULL && strcmp(e, "keep") == 0);
+
+	for (i = 0; i < nitems(crash_noise); i++)
+		crash_noise_len[i] = strlen(crash_noise[i]);
+}
+
+/*
+ * Whether lines are being recorded. Callers check this before formatting a
+ * line: recording runs on every log call even when file logging is off, so
+ * the format cost is the whole cost when the ring is switched off.
+ */
+int
+crash_log_recording(void)
+{
+	crash_log_resolve();
+	return (crash_log_enabled);
+}
+
 static int
 crash_noise_dropped(void)
 {
-	const char	*e;
-
-	if (crash_noise_keep == -1) {
-		e = getenv("TMUX_CRASH_LOG_NOISE");
-		crash_noise_keep = (e != NULL && strcmp(e, "keep") == 0);
-	}
 	return (!crash_noise_keep);
 }
 
@@ -103,10 +134,13 @@ crash_log_record(const char *line)
 	unsigned	i;
 	char		summary[64];
 
+	if (!crash_log_recording())
+		return;
+
 	if (crash_noise_dropped()) {
 		for (i = 0; i < nitems(crash_noise); i++) {
 			if (strncmp(line, crash_noise[i],
-			    strlen(crash_noise[i])) == 0) {
+			    crash_noise_len[i]) == 0) {
 				crash_ring_dropped++;
 				return;
 			}
@@ -201,7 +235,11 @@ crash_dump(int sig)
 	if (crash_path[0] == '\0')
 		return;		/* not armed: client process, or pre-init */
 
-	fd = open(crash_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+	/*
+	 * O_NOFOLLOW: the socket directory can be shared, and a symlink left
+	 * at the crash path would otherwise be followed and truncated.
+	 */
+	fd = open(crash_path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0600);
 	if (fd == -1)
 		return;
 
@@ -285,14 +323,19 @@ crash_handler(int sig)
 
 	crash_dump(sig);
 
-	/* Restore the default and re-raise so the OS crash reporter runs too. */
-	signal(sig, SIG_DFL);
+	/*
+	 * Re-raise so the OS crash reporter runs too. SA_RESETHAND has already
+	 * restored the default disposition, and the signal is blocked until we
+	 * return, so this delivers the default action on the way out.
+	 */
 	raise(sig);
 }
 
 /*
  * Keep only the newest CRASH_KEEP_FILES crash files. Runs at init time on the
  * normal path, so ordinary libc calls are fine here (unlike the handler).
+ * One pass considers at most CRASH_PRUNE_WINDOW files; a directory holding
+ * more than that converges over successive server starts.
  */
 static void
 crash_prune(const char *dir)
@@ -303,19 +346,25 @@ crash_prune(const char *dir)
 	struct {
 		char	name[256];
 		time_t	mtime;
-	}		 ents[128];
+	}		 ents[CRASH_PRUNE_WINDOW];
 	unsigned	 n = 0, i, j, oldest;
+	int		 truncated = 0;
 	char		 path[CRASH_PATH_MAX];
 
 	d = opendir(dir);
 	if (d == NULL)
 		return;
-	while ((de = readdir(d)) != NULL && n < nitems(ents)) {
-		if (strncmp(de->d_name, "tmux-crash-", 11) != 0)
+	while ((de = readdir(d)) != NULL) {
+		if (strncmp(de->d_name, CRASH_FILE_PREFIX,
+		    sizeof CRASH_FILE_PREFIX - 1) != 0)
 			continue;
+		if (n == nitems(ents)) {
+			truncated = 1;
+			break;
+		}
 		xsnprintf(path, sizeof path, "%s/%s", dir, de->d_name);
-		if (stat(path, &st) != 0)
-			continue;
+		if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+			continue;	/* skip symlinks and directories */
 		strlcpy(ents[n].name, de->d_name, sizeof ents[n].name);
 		ents[n].mtime = st.st_mtime;
 		n++;
@@ -334,6 +383,11 @@ crash_prune(const char *dir)
 			ents[j] = ents[j + 1];
 		n--;
 	}
+
+	if (truncated) {
+		log_debug("crash log: more than %u files in %s, pruning the "
+		    "rest on a later start", (unsigned)nitems(ents), dir);
+	}
 }
 
 void
@@ -345,20 +399,34 @@ crash_log_init(const char *dir)
 	struct sigaction	sa;
 	stack_t			ss;
 	char			num[24];
+	void			*warm[1];
 	unsigned		i;
 
 	if (dir == NULL || *dir == '\0')
 		dir = "/tmp";
 	(void)mkdir(dir, 0700);
 
+	/*
+	 * Resolve the environment now, on the normal path: the handler must
+	 * never call getenv(), which is not async-signal-safe.
+	 */
+	crash_log_resolve();
+
 	/* Precompute the crash file path: <dir>/tmux-crash-<pid>.log */
 	strlcpy(crash_path, dir, sizeof crash_path);
-	strlcat(crash_path, "/tmux-crash-", sizeof crash_path);
+	strlcat(crash_path, "/" CRASH_FILE_PREFIX, sizeof crash_path);
 	crash_utoa((unsigned long)getpid(), num, sizeof num);
 	strlcat(crash_path, num, sizeof crash_path);
 	strlcat(crash_path, ".log", sizeof crash_path);
 
 	crash_prune(dir);
+
+	/*
+	 * Take one backtrace now. The first call can fault in the unwinder,
+	 * which may allocate -- doing that for the first time inside the
+	 * handler is exactly where it must not happen.
+	 */
+	(void)backtrace(warm, nitems(warm));
 
 	/* Alternate stack so a stack-overflow SIGSEGV can still be handled. */
 	ss.ss_sp = crash_altstack;

@@ -31,7 +31,8 @@
  *
  * Set TMUX_CRASH_LOG_NOISE=keep to retain the per-glyph render lines that are
  * normally dropped from the ring (needed when the crash is in the render path
- * itself).
+ * itself). Set TMUX_CRASH_LOG=off to switch recording off entirely, which
+ * also removes the per-log-line formatting cost.
  */
 
 /* Number of recent log lines retained, and the max bytes stored per line. */
@@ -46,6 +47,15 @@ void	crash_log_dump(void);
 
 /* Record one already-formatted log line into the ring (cheap, no malloc). */
 void		crash_log_record(const char *line);
+
+/*
+ * Whether the ring is recording. Check this before formatting a log line:
+ * recording runs on every log call even when file logging is off, so once the
+ * ring is switched off (TMUX_CRASH_LOG=off) the formatting is the only cost
+ * left to avoid.
+ */
+int		crash_log_recording(void);
+
 unsigned	crash_log_ring_head(void);
 const char	*crash_log_ring_line(unsigned idx);
 

@@ -106,11 +106,12 @@ log_vwrite(const char *msg, va_list ap, const char *prefix)
 
 #ifdef ENABLE_CRASH_LOG
 	/*
-	 * Record every line into the crash ring, even when file logging is off,
-	 * so a daily build leaves a trail after a crash. Bounded and malloc-free
-	 * so the common (logging-off) path stays cheap.
+	 * Record every line into the crash ring, even when file logging is
+	 * off, so a daily build leaves a trail after a crash. Bounded and
+	 * malloc-free, but the two formatting passes are not free on the
+	 * render path, so skip them entirely when recording is switched off.
 	 */
-	{
+	if (crash_log_recording()) {
 		char		rbuf[CRASH_RING_LINE];
 		va_list		ap2;
 		int		pl;

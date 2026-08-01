@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../crash-log.h"
 
@@ -157,11 +158,47 @@ TEST(long_line_truncated_not_overflowed)
 	    "line truncated to slot size");
 }
 
-int
-main(void)
+/*
+ * Recording costs a full vsnprintf on every log line, including the render
+ * lines the filter then throws away, and it runs even when file logging is
+ * off. TMUX_CRASH_LOG=off must switch the whole thing off: nothing recorded,
+ * and callers can skip the formatting entirely.
+ *
+ * Env resolution happens once per process, so this case runs in a re-executed
+ * child rather than depending on test order.
+ */
+TEST(disabled_by_env_records_nothing)
 {
+	ASSERT(crash_log_recording() == 0,
+	    "TMUX_CRASH_LOG=off should disable recording");
+
+	crash_log_record("cmdq_next <global>: empty");
+	crash_log_record("server_client_check_pane_buffer: pane %4 is on");
+	ASSERT(crash_log_ring_head() == 0, "nothing should be recorded");
+}
+
+/* The default is on: the trail is there without the user asking. */
+TEST(enabled_by_default)
+{
+	ASSERT(crash_log_recording() == 1,
+	    "recording should be on unless switched off");
+}
+
+int
+main(int argc, char **argv)
+{
+	const char	*mode = getenv("TEST_CRASH_RING_MODE");
+
+	if (mode != NULL && strcmp(mode, "disabled") == 0) {
+		printf("test_crash_ring (TMUX_CRASH_LOG=off):\n");
+		RUN_TEST(disabled_by_env_records_nothing);
+		printf("%d tests, %d failed\n", tests_run, tests_failed);
+		return (tests_failed ? 1 : 0);
+	}
+
 	printf("test_crash_ring:\n");
 
+	RUN_TEST(enabled_by_default);
 	RUN_TEST(normal_lines_kept);
 	RUN_TEST(noise_lines_dropped);
 	RUN_TEST(noise_run_folded_into_summary);
@@ -169,6 +206,16 @@ main(void)
 	RUN_TEST(prefix_match_only_at_line_start);
 	RUN_TEST(long_line_truncated_not_overflowed);
 
-	printf("%d tests, %d failed\n", tests_run, tests_failed);
-	return (tests_failed ? 1 : 0);
+	/* Re-exec so the disabled case starts from unresolved state. */
+	printf("  re-exec with TMUX_CRASH_LOG=off ...\n");
+	if (setenv("TMUX_CRASH_LOG", "off", 1) != 0 ||
+	    setenv("TEST_CRASH_RING_MODE", "disabled", 1) != 0) {
+		printf("FAIL: setenv\n");
+		return (1);
+	}
+	fflush(stdout);
+	if (argc > 0)
+		execv(argv[0], argv);
+	printf("FAIL: execv\n");
+	return (1);
 }

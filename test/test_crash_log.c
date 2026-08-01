@@ -201,6 +201,61 @@ test_noise_kept_with_env(void)
 	    "header flags that the filter was off");
 }
 
+/*
+ * The crash file is opened with O_CREAT|O_TRUNC in a directory that may be
+ * shared. A symlink planted at the crash path must not be followed, or a
+ * crash would truncate whatever it points at.
+ */
+static void
+test_symlink_at_crash_path_not_followed(void)
+{
+	pid_t	 pid;
+	int	 status;
+	char	 target[256], link[256], buf[64];
+	FILE	*f;
+
+	snprintf(target, sizeof target, "%s/precious", TESTDIR);
+	if ((f = fopen(target, "w")) == NULL) {
+		check(0, "could not create symlink target");
+		return;
+	}
+	fputs("do not truncate me", f);
+	fclose(f);
+
+	fflush(stdout);
+	if ((pid = fork()) == 0) {
+		/* The child knows the path crash_log_init() will pick. */
+		snprintf(link, sizeof link, "%s/tmux-crash-%ld.log", TESTDIR,
+		    (long)getpid());
+		unlink(link);
+		if (symlink(target, link) != 0)
+			_exit(2);
+		crash_log_init(TESTDIR);
+		log_debug("cmd: a marker line");
+		fatalx("boom");
+		/* NOTREACHED */
+	}
+	waitpid(pid, &status, 0);
+	check(WIFEXITED(status) && WEXITSTATUS(status) == 1,
+	    "symlink child exited 1");
+
+	if ((f = fopen(target, "r")) == NULL) {
+		check(0, "symlink target should still exist");
+		return;
+	}
+	buf[0] = '\0';
+	if (fgets(buf, sizeof buf, f) == NULL)
+		buf[0] = '\0';
+	fclose(f);
+	check(strcmp(buf, "do not truncate me") == 0,
+	    "symlink target must not be truncated by the crash dump");
+
+	snprintf(link, sizeof link, "%s/tmux-crash-%ld.log", TESTDIR,
+	    (long)pid);
+	unlink(link);
+	unlink(target);
+}
+
 int
 main(void)
 {
@@ -210,6 +265,7 @@ main(void)
 	test_signal_path_still_works();
 	test_noise_dropped_by_default();
 	test_noise_kept_with_env();
+	test_symlink_at_crash_path_not_followed();
 
 	if (failures != 0) {
 		printf("\n%d test(s) failed\n", failures);
