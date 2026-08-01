@@ -4,6 +4,7 @@
  * Compile standalone: cc -o test_version test_version.c ../version-format.c
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -179,6 +180,52 @@ TEST(full_zero_epoch)
 	ASSERT_STR_EQ(buf, "next-3.7+g94c8b83", "zero epoch -> short only");
 }
 
+/*
+ * gmtime_r refuses timestamps it cannot represent and leaves the caller's
+ * struct tm untouched; formatting from it prints whatever was on the stack
+ * (observed: "1901--241680295-01"). An unrepresentable build time must
+ * degrade to a defined string instead.
+ */
+TEST(relative_handles_unrepresentable_build_time)
+{
+	char	buf[64];
+	time_t	build = (time_t)67768036191676800LL;	/* past gmtime range */
+	time_t	now = build + 604800LL * 2;		/* more than a week on */
+
+	version_format_relative(buf, sizeof buf, build, now);
+	ASSERT_STR_EQ(buf, "unknown",
+	    "unrepresentable build time should report unknown");
+}
+
+/* The version string is still useful even when its date is not. */
+TEST(full_handles_unrepresentable_build_time)
+{
+	char	buf[128];
+	time_t	build = (time_t)67768036191676800LL;
+	time_t	now = build + 604800LL * 2;
+
+	version_format_full(buf, sizeof buf, "3.7", "abc1234", build, now);
+	ASSERT_STR_EQ(buf, "3.7+gabc1234",
+	    "an undateable build should fall back to the plain version");
+}
+
+/*
+ * now - build overflows for extreme timestamps. The elapsed time must still
+ * be computed without signed overflow, and a build stamped in the future
+ * reads as "just now" rather than a huge negative age.
+ */
+TEST(relative_survives_extreme_timestamps)
+{
+	char	buf[64];
+
+	version_format_relative(buf, sizeof buf, (time_t)INT64_MIN,
+	    (time_t)INT64_MAX);
+	ASSERT(buf[0] != '\0', "must produce something");
+
+	version_format_relative(buf, sizeof buf, (time_t)INT64_MAX, 0);
+	ASSERT_STR_EQ(buf, "just now", "a future build time reads as just now");
+}
+
 int
 main(void)
 {
@@ -199,6 +246,9 @@ main(void)
 	RUN_TEST(full_hours_ago);
 	RUN_TEST(full_no_hash);
 	RUN_TEST(full_zero_epoch);
+	RUN_TEST(relative_handles_unrepresentable_build_time);
+	RUN_TEST(full_handles_unrepresentable_build_time);
+	RUN_TEST(relative_survives_extreme_timestamps);
 
 	printf("\n%d tests, %d failed\n", tests_run, tests_failed);
 	return (tests_failed > 0 ? 1 : 0);

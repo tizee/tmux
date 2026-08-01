@@ -16,11 +16,34 @@
  * OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
 #include "version-format.h"
+
+/* Boundaries of the relative-time buckets. */
+#define VERSION_MINUTE_SECS	60
+#define VERSION_HOUR_SECS	3600
+#define VERSION_DAY_SECS	86400
+#define VERSION_WEEK_SECS	604800
+
+/*
+ * Format build as a UTC date with fmt. Falls back to "unknown" when the
+ * timestamp is outside the range gmtime_r can represent: it returns NULL and
+ * leaves the struct tm untouched, so formatting it anyway would print
+ * whatever happened to be on the stack.
+ */
+static void
+version_format_date(char *buf, size_t len, const char *fmt, time_t build)
+{
+	struct tm	tm;
+
+	if (gmtime_r(&build, &tm) == NULL ||
+	    strftime(buf, len, fmt, &tm) == 0)
+		snprintf(buf, len, "unknown");
+}
 
 void
 version_format_short(char *buf, size_t len, const char *base,
@@ -35,43 +58,57 @@ version_format_short(char *buf, size_t len, const char *base,
 void
 version_format_relative(char *buf, size_t len, time_t build, time_t now)
 {
-	long		 delta = (long)(now - build);
-	struct tm	 tm;
+	uint64_t	delta;
 
-	if (delta < 60) {
+	if (now <= build) {
+		/* Clock skew, or a build stamped in the future. */
 		snprintf(buf, len, "just now");
 		return;
 	}
-	if (delta < 3600) {
-		long	minutes = delta / 60;
+
+	/*
+	 * Unsigned subtraction is defined on wrap, and now > build makes the
+	 * result the true elapsed time; computing now - build as time_t would
+	 * overflow for extreme stamps.
+	 */
+	delta = (uint64_t)now - (uint64_t)build;
+
+	if (delta < VERSION_MINUTE_SECS) {
+		snprintf(buf, len, "just now");
+		return;
+	}
+	if (delta < VERSION_HOUR_SECS) {
+		uint64_t	minutes = delta / VERSION_MINUTE_SECS;
 
 		if (minutes > 1)
-			snprintf(buf, len, "%ld min ago", minutes);
+			snprintf(buf, len, "%llu min ago",
+			    (unsigned long long)minutes);
 		else
 			snprintf(buf, len, "1 min ago");
 		return;
 	}
-	if (delta < 86400) {
-		long	hours = delta / 3600;
+	if (delta < VERSION_DAY_SECS) {
+		uint64_t	hours = delta / VERSION_HOUR_SECS;
 
 		if (hours > 1)
-			snprintf(buf, len, "%ld hours ago", hours);
+			snprintf(buf, len, "%llu hours ago",
+			    (unsigned long long)hours);
 		else
 			snprintf(buf, len, "1 hour ago");
 		return;
 	}
-	if (delta < 604800) {
-		long	days = delta / 86400;
+	if (delta < VERSION_WEEK_SECS) {
+		uint64_t	days = delta / VERSION_DAY_SECS;
 
 		if (days == 1)
 			snprintf(buf, len, "yesterday");
 		else
-			snprintf(buf, len, "%ld days ago", days);
+			snprintf(buf, len, "%llu days ago",
+			    (unsigned long long)days);
 		return;
 	}
 
-	gmtime_r(&build, &tm);
-	strftime(buf, len, "%Y-%m-%d", &tm);
+	version_format_date(buf, len, "%Y-%m-%d", build);
 }
 
 void
@@ -81,7 +118,6 @@ version_format_full(char *buf, size_t len, const char *base,
 	char		 shortver[128];
 	char		 iso[32];
 	char		 rel[64];
-	struct tm	 tm;
 
 	version_format_short(shortver, sizeof shortver, base, git_hash);
 
@@ -90,8 +126,12 @@ version_format_full(char *buf, size_t len, const char *base,
 		return;
 	}
 
-	gmtime_r(&build, &tm);
-	strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", &tm);
+	version_format_date(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", build);
+	if (strcmp(iso, "unknown") == 0) {
+		/* No usable date: the version alone is still worth printing. */
+		snprintf(buf, len, "%s", shortver);
+		return;
+	}
 	version_format_relative(rel, sizeof rel, build, now);
 
 	snprintf(buf, len, "%s (released %s, %s)", shortver, iso, rel);
