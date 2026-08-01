@@ -384,8 +384,7 @@ struct window_copy_mode_data {
 	struct capture_hint	*capture_hints;
 	int			 capture_hint_count;
 	char			*capture_hint_keys;
-	char			 capture_input[CAPTURE_HINT_MAX_LEN];
-	int			 capture_input_len;
+	struct capture_hint_input capture_input;
 	char			*capture_key_table;
 	struct grid_cell	 capture_match_gc;	/* matched text */
 	struct grid_cell	 capture_hint_gc;	/* hint label */
@@ -5817,7 +5816,7 @@ window_copy_capture_clear(struct window_copy_mode_data *data)
 
 	capture_pattern_free(&data->capture_pattern);
 
-	data->capture_input_len = 0;
+	capture_hint_input_reset(&data->capture_input);
 }
 
 /*
@@ -5982,7 +5981,17 @@ window_copy_capture_start(struct window_mode_entry *wme, struct client *c)
 	/* Compile the pattern; on failure leave the overlay disarmed. */
 	pattern_str = window_copy_capture_pattern(oo);
 	if (capture_pattern_compile(&data->capture_pattern, pattern_str) != 0) {
-		log_debug("%s: invalid capture pattern", __func__);
+		/*
+		 * The pattern comes from a user option, so the regex error is
+		 * the only thing that explains why nothing happened.
+		 */
+		log_debug("%s: invalid capture pattern: %s", __func__,
+		    capture_pattern_error(&data->capture_pattern));
+		if (c != NULL) {
+			status_message_set(c, -1, 1, 0, 0,
+			    "capture: invalid pattern: %s",
+			    capture_pattern_error(&data->capture_pattern));
+		}
 		free(pattern_str);
 		return;
 	}
@@ -6092,7 +6101,7 @@ window_copy_capture_start(struct window_mode_entry *wme, struct client *c)
 		key_bindings_remove_table(data->capture_key_table);
 	window_copy_capture_bind_keys(data);
 
-	data->capture_input_len = 0;
+	capture_hint_input_reset(&data->capture_input);
 	data->capture_active = 1;
 	if (c != NULL)
 		server_client_set_key_table(c, data->capture_key_table);
@@ -6141,54 +6150,39 @@ window_copy_capture_key(struct window_mode_entry *wme, struct client *c,
 {
 	struct window_copy_mode_data	*data = wme->data;
 	struct capture_match		*m;
-	struct capture_hint		*h;
 	char				*buf;
 	size_t				 len;
-	int				 i, j, prefixes, set_paste, set_clip;
+	int				 i, hint = -1, set_paste, set_clip;
+	enum capture_hint_match		 verdict;
 
-	if (data->capture_input_len >= CAPTURE_HINT_MAX_LEN) {
-		data->capture_input_len = 0;
+	verdict = capture_hint_input_feed(&data->capture_input, &hint,
+	    data->capture_hints, data->capture_hint_count, (char)(key & 0xff));
+	if (verdict != CAPTURE_HINT_MATCH_EXACT) {
+		window_copy_redraw_screen(wme);
 		return (0);
 	}
-	data->capture_input[data->capture_input_len++] = (char)(key & 0xff);
 
-	prefixes = 0;
-	for (i = 0; i < data->capture_hint_count; i++) {
-		h = &data->capture_hints[i];
-		if (h->len < data->capture_input_len)
-			continue;
-		if (memcmp(h->label, data->capture_input,
-		    (size_t)data->capture_input_len) != 0)
-			continue;
-		if (h->len == data->capture_input_len) {
-			/* Exact match: find a match with this hint and copy. */
-			m = NULL;
-			for (j = 0; j < data->capture_match_count; j++) {
-				if (data->capture_match_hint[j] == i) {
-					m = &data->capture_matches[j];
-					break;
-				}
-			}
-			if (m == NULL)
-				break;
-			buf = m->text;
-			len = strlen(buf);
-			set_paste = 1;
-			set_clip = 1;
-			window_copy_copy_buffer(wme, NULL, xstrdup(buf), len,
-			    set_paste, set_clip);
-			window_copy_capture_stop(wme, c);
-			return (1);
+	/* Any match carrying this hint has the same text; take the first. */
+	m = NULL;
+	for (i = 0; i < data->capture_match_count; i++) {
+		if (data->capture_match_hint[i] == hint) {
+			m = &data->capture_matches[i];
+			break;
 		}
-		prefixes++;
+	}
+	if (m == NULL) {
+		window_copy_redraw_screen(wme);
+		return (0);
 	}
 
-	if (prefixes == 0) {
-		/* No hint matches the input so far: reset and redraw. */
-		data->capture_input_len = 0;
-	}
-	window_copy_redraw_screen(wme);
-	return (0);
+	buf = m->text;
+	len = strlen(buf);
+	set_paste = 1;
+	set_clip = 1;
+	window_copy_copy_buffer(wme, NULL, xstrdup(buf), len, set_paste,
+	    set_clip);
+	window_copy_capture_stop(wme, c);
+	return (1);
 }
 
 /*
@@ -6272,10 +6266,10 @@ window_copy_capture_draw(struct window_mode_entry *wme,
 		h = &data->capture_hints[data->capture_match_hint[i]];
 
 		/* Hide hints that no longer match the typed prefix. */
-		if (data->capture_input_len > 0 &&
-		    (h->len < data->capture_input_len ||
-		     memcmp(h->label, data->capture_input,
-			    (size_t)data->capture_input_len) != 0))
+		if (data->capture_input.len > 0 &&
+		    (h->len < data->capture_input.len ||
+		     memcmp(h->label, data->capture_input.buf,
+			    (size_t)data->capture_input.len) != 0))
 			continue;
 
 		if (m->sy >= sy || m->sx >= sx)
@@ -6290,7 +6284,7 @@ window_copy_capture_draw(struct window_mode_entry *wme,
 
 		/* Layer 2: overlay the hint label on the match start. */
 		screen_write_cursormove(ctx, m->sx, m->sy, 0);
-		window_copy_capture_draw_label(ctx, h, data->capture_input_len,
+		window_copy_capture_draw_label(ctx, h, data->capture_input.len,
 		    &data->capture_hint_gc, &data->capture_typed_gc,
 		    sx - m->sx);
 	}
